@@ -62,7 +62,23 @@ def extract_address(url: str):
     return m.group(0) if m else None
 
 # -------------------------------------------------------------------
-# 2. SIDEBAR
+# 2. SICHERE API-ABFRAGE (Behebt den JSONDecodeError)
+# -------------------------------------------------------------------
+def safe_request_json(url: str, params: dict):
+    """Führt einen GET-Request aus und fängt JSON-Fehler ab."""
+    try:
+        res = requests.get(url, params=params, timeout=15)
+        res.raise_for_status() # Prüft auf HTTP 4xx/5xx Fehler
+        return res.json(), None
+    except requests.exceptions.HTTPError as e:
+        return None, f"HTTP-Fehler: {e.response.status_code} (API-Key ungültig oder Limit erreicht?)"
+    except requests.exceptions.JSONDecodeError:
+        return None, "Die API hat kein gültiges JSON zurückgegeben (möglicherweise ein Ratenlimit oder ein Serverfehler)."
+    except Exception as e:
+        return None, f"Netzwerkfehler: {str(e)}"
+
+# -------------------------------------------------------------------
+# 3. SIDEBAR
 # -------------------------------------------------------------------
 with st.sidebar:
     st.header("⚙️ Setup")
@@ -81,18 +97,21 @@ with st.sidebar:
     st.markdown("⚠️ **Nur für autorisierte Audits.**")
 
 # -------------------------------------------------------------------
-# 3. HELPER FUNCTIONS
+# 4. HELPER FUNCTIONS
 # -------------------------------------------------------------------
 @st.cache_data(ttl=300)
 def fetch_contract(address: str, chain_id: int):
     key = get_api_key()
     if not key: return None, "Kein API-Key."
     params = {"chainid": chain_id, "module": "contract", "apikey": key}
-    try:
-        src_res = requests.get(API_BASE, params={**params, "action": "getsourcecode", "address": address}).json()
-        create_res = requests.get(API_BASE, params={**params, "action": "getcontractcreation", "contractaddresses": address}).json()
-    except Exception as e: return None, str(e)
-    if src_res.get("status") != "1": return None, "Fehler beim Abrufen."
+    
+    src_res, err = safe_request_json(API_BASE, {**params, "action": "getsourcecode", "address": address})
+    if err: return None, err
+    
+    create_res, err = safe_request_json(API_BASE, {**params, "action": "getcontractcreation", "contractaddresses": address})
+    if err: return None, err
+    
+    if src_res.get("status") != "1": return None, "Fehler beim Abrufen des Contracts."
     result = src_res["result"][0]
     creation_bytecode = create_res["result"][0].get("creationBytecode", "") if create_res.get("status") == "1" else ""
     return {"source": result.get("SourceCode", ""), "contract_name": result.get("ContractName", ""), "creation_bytecode": creation_bytecode}, None
@@ -101,13 +120,15 @@ def fetch_contract(address: str, chain_id: int):
 def get_storage_at(address: str, slot: str, chain_id: int):
     key = get_api_key()
     params = {"chainid": chain_id, "module": "proxy", "action": "eth_getStorageAt", "address": address, "position": slot, "tag": "latest", "apikey": key}
-    return requests.get(API_BASE, params=params).json().get("result", "0x")
+    res, err = safe_request_json(API_BASE, params)
+    return res.get("result", "0x") if res else "0x"
 
 @st.cache_data(ttl=60)
 def fetch_tx_data(tx_hash: str, chain_id: int):
     key = get_api_key()
     params = {"chainid": chain_id, "module": "proxy", "action": "eth_getTransactionByHash", "txhash": tx_hash, "apikey": key}
-    return requests.get(API_BASE, params=params).json().get("result", None), None
+    res, err = safe_request_json(API_BASE, params)
+    return res.get("result", None) if res else None, err
 
 def calculate_private_key_from_nonce(r_hex, s1_hex, s2_hex, msg1, msg2):
     try:
@@ -125,7 +146,6 @@ def calculate_private_key_from_nonce(r_hex, s1_hex, s2_hex, msg1, msg2):
     except Exception as e: return None, str(e)
 
 def analyze_source_code(source: str):
-    """Scannt Quellcode nach Lücken und gibt Angreifer-Szenarien zurück."""
     patterns = {
         "Reentrancy": (r"\.call\{.*\}\(", "Der Angreifer (0x1214...) erstellt einen bösartigen Contract. Er ruft `withdraw()` auf. Bevor dein Vertrag das Guthaben auf 0 setzt, ruft der Angreifer über seine `receive()`-Funktion erneut `withdraw()` auf und zieht mehr Geld ab, als ihm zusteht.", "Nutze das Checks-Effects-Interactions Pattern oder einen `nonReentrant` Modifier."),
         "Tx.origin Auth": (r"tx\.origin", "Der Angreifer (0x1214...) lockt den Besitzer auf eine Phishing-Seite. Diese löst eine Transaktion aus. Da der Vertrag `tx.origin` nutzt, denkt er, der Besitzer sei der Aufrufer, und führt die Aktion aus.", "Nutze `msg.sender` anstelle von `tx.origin` für Authentifizierungen."),
@@ -133,18 +153,13 @@ def analyze_source_code(source: str):
         "Delegatecall": (r"delegatecall\s*\(", "Der Angreifer (0x1214...) übergibt eine bösartige Contract-Adresse an den Delegatecall. Da der Code im Kontext deines Vertrags ausgeführt wird, kann er den Owner überschreiben oder Gelder stehlen.", "Erlaube Delegatecalls nur an feste, vertrauenswürdige Adressen (Whitelist)."),
         "Weak Randomness": (r"block\.timestamp|blockhash|block\.difficulty", "Der Angreifer (0x1214...) schreibt einen eigenen Smart Contract, der den Block-Timestamp manipulieren oder vorhersagen kann, um ein Gewinnspiel oder einen Mint zu gewinnen.", "Nutze ein sicheres Orakel wie Chainlink VRF für Zufallszahlen.")
     }
-    
     findings = []
     lines = source.split('\n')
     for i, line in enumerate(lines):
         for name, (pattern, scenario, mitigation) in patterns.items():
             if re.search(pattern, line, re.IGNORECASE):
-                # Verhindere Duplikate für dieselbe Zeile
                 if not any(f['line'] == i+1 and f['name'] == name for f in findings):
-                    findings.append({
-                        "name": name, "line": i+1, "code": line.strip(),
-                        "scenario": scenario, "mitigation": mitigation
-                    })
+                    findings.append({"name": name, "line": i+1, "code": line.strip(), "scenario": scenario, "mitigation": mitigation})
     return findings
 
 def generate_pdf(contract_name, address, score, vulns, rugs, is_verified):
@@ -182,7 +197,7 @@ def disassemble_bytecode(hex_str):
     return out
 
 # -------------------------------------------------------------------
-# 4. UI / TABS
+# 5. UI / TABS
 # -------------------------------------------------------------------
 st.title("🛡️ Ultimate Crypto Security & Cracking Suite")
 st.caption(f"Netzwerk: **{selected_chain_name}** | Alle Features aktiv")
@@ -254,35 +269,38 @@ with tab3:
     w_addr = st.text_input("Wallet Adresse", placeholder="0x...")
     if st.button("Wallet & Approvals prüfen"):
         if w_addr:
-            res = requests.get(f"{GOPLUS_BASE}/address_security/{w_addr}?chain_id={chain_id}").json()
-            if res.get("result", {}).get("is_malicious") == "1": st.error("🚨 Blacklisted!")
+            res = safe_request_json(f"{GOPLUS_BASE}/address_security/{w_addr}?chain_id={chain_id}", {})[0]
+            if res and res.get("result", {}).get("is_malicious") == "1": st.error("🚨 Blacklisted!")
             else: st.success("✅ Wallet sauber.")
             
-            app_req = requests.get(f"{GOPLUS_BASE}/approval_security/{chain_id}?addresses={w_addr}").json()
-            result_data = app_req.get("result", {})
-            approvals = result_data.get(w_addr.lower(), []) if isinstance(result_data, dict) else []
-            if approvals:
-                st.warning(f"⚠️ {len(approvals)} riskante Approvals!")
-                for a in approvals: st.write(f"- {a.get('token_symbol')} an `{a.get('spender')}`")
-            else: st.success("✅ Keine riskanten Freigaben.")
+            app_req = safe_request_json(f"{GOPLUS_BASE}/approval_security/{chain_id}?addresses={w_addr}", {})[0]
+            if app_req:
+                result_data = app_req.get("result", {})
+                approvals = result_data.get(w_addr.lower(), []) if isinstance(result_data, dict) else []
+                if approvals:
+                    st.warning(f"⚠️ {len(approvals)} riskante Approvals!")
+                    for a in approvals: st.write(f"- {a.get('token_symbol')} an `{a.get('spender')}`")
+                else: st.success("✅ Keine riskanten Freigaben.")
 
     st.subheader("🍯 Honeypot & Tax Scanner")
     token_addr = st.text_input("Token Adresse prüfen", placeholder="0x...", key="honeypot")
     if st.button("Honeypot prüfen"):
         if token_addr:
-            t_data = requests.get(f"{GOPLUS_BASE}/token_security/{chain_id}?contract_addresses={token_addr}").json().get("result", {}).get(token_addr.lower(), {})
-            if t_data.get("is_honeypot") == "1": st.error("🚨 HONEYPOT!")
-            else: st.success("✅ Kein Honeypot.")
-            st.metric("Kauf-Tax", f"{float(t_data.get('buy_tax', 0))*100}%")
-            st.metric("Verkauf-Tax", f"{float(t_data.get('sell_tax', 0))*100}%")
+            t_data_res = safe_request_json(f"{GOPLUS_BASE}/token_security/{chain_id}?contract_addresses={token_addr}", {})[0]
+            if t_data_res:
+                t_data = t_data_res.get("result", {}).get(token_addr.lower(), {})
+                if t_data.get("is_honeypot") == "1": st.error("🚨 HONEYPOT!")
+                else: st.success("✅ Kein Honeypot.")
+                st.metric("Kauf-Tax", f"{float(t_data.get('buy_tax', 0))*100}%")
+                st.metric("Verkauf-Tax", f"{float(t_data.get('sell_tax', 0))*100}%")
 
     st.subheader("🎣 Phishing URL Checker")
     phish_url = st.text_input("URL eingeben")
     if st.button("URL scannen"):
         if phish_url:
             enc = urllib.parse.quote(phish_url)
-            res = requests.get(f"{GOPLUS_BASE}/phishing_site?url={enc}").json()
-            if res.get("result", {}).get("phishing_site") == 1: st.error("🚨 PHISHING SEITE!")
+            res = safe_request_json(f"{GOPLUS_BASE}/phishing_site?url={enc}", {})[0]
+            if res and res.get("result", {}).get("phishing_site") == 1: st.error("🚨 PHISHING SEITE!")
             else: st.success("✅ URL ist clean.")
 
 # --- TAB 4: CRYPTO CRACKER ---
@@ -346,16 +364,17 @@ with tab6:
     team_w = st.text_input("Team Wallet überwachen")
     if st.button("Live Check starten"):
         if team_w:
-            res = requests.get(f"{GOPLUS_BASE}/address_security/{team_w}?chain_id={chain_id}").json()
-            if res.get("result", {}).get("is_malicious") == "1": st.error("🚨 GEFAHR! Blacklisted.")
+            res = safe_request_json(f"{GOPLUS_BASE}/address_security/{team_w}?chain_id={chain_id}", {})[0]
+            if res and res.get("result", {}).get("is_malicious") == "1": st.error("🚨 GEFAHR! Blacklisted.")
             else: st.success("✅ Team-Wallet ist sauber.")
 
     st.subheader("Transaktions-Simulator (Calldata Decoder)")
     pf_tx = st.text_input("Transaction Hash")
     if st.button("Tx analysieren"):
         if pf_tx:
-            tx, _ = fetch_tx_data(pf_tx, chain_id)
-            if tx:
+            tx, err = fetch_tx_data(pf_tx, chain_id)
+            if err: st.error(err)
+            elif tx:
                 input_data = tx.get("input", "0x")
                 st.info(f"Empfänger: `{tx.get('to')}`")
                 if input_data == "0x": st.write("Einfache Überweisung.")
@@ -371,10 +390,13 @@ with tab7:
     if st.button("Live Gas Tracker"):
         key = get_api_key()
         params = {"chainid": chain_id, "module": "gastracker", "action": "gasoracle", "apikey": key}
-        g = requests.get(API_BASE, params=params).json().get("result", {})
-        st.metric("Langsam", f"{g.get('SafeGasPrice')} Gwei")
-        st.metric("Standard", f"{g.get('ProposeGasPrice')} Gwei")
-        st.metric("Schnell", f"{g.get('FastGasPrice')} Gwei")
+        g_res, err = safe_request_json(API_BASE, params)
+        if err: st.error(err)
+        else:
+            g = g_res.get("result", {})
+            st.metric("Langsam", f"{g.get('SafeGasPrice')} Gwei")
+            st.metric("Standard", f"{g.get('ProposeGasPrice')} Gwei")
+            st.metric("Schnell", f"{g.get('FastGasPrice')} Gwei")
 
     st.subheader("Keystore JSON Generator")
     pk_input = st.text_input("Private Key (mit oder ohne 0x)", type="password")
@@ -417,24 +439,27 @@ with tab8:
             if poison_addr:
                 key = get_api_key()
                 params = {"chainid": chain_id, "module": "account", "action": "txlist", "address": poison_addr, "sort": "desc", "page": 1, "offset": 50, "apikey": key}
-                txs = requests.get(API_BASE, params=params).json().get("result", [])
-                seen = {}
-                found = False
-                for tx in txs:
-                    for target in [tx.get("from", ""), tx.get("to", "")]:
-                        if target and target.lower() != poison_addr.lower():
-                            prefix, suffix = target[:6], target[-4:]
-                            if (prefix, suffix) in seen and seen[(prefix, suffix)] != target:
-                                st.error(f"🚨 Poisoning: `{target}` sieht aus wie `{seen[(prefix, suffix)]}`")
-                                found = True
-                            else: seen[(prefix, suffix)] = target
-                if not found: st.success("✅ Keine verdächtigen Lookalikes gefunden.")
+                txs_res, err = safe_request_json(API_BASE, params)
+                if err: st.error(err)
+                else:
+                    txs = txs_res.get("result", [])
+                    seen = {}
+                    found = False
+                    for tx in txs:
+                        for target in [tx.get("from", ""), tx.get("to", "")]:
+                            if target and target.lower() != poison_addr.lower():
+                                prefix, suffix = target[:6], target[-4:]
+                                if (prefix, suffix) in seen and seen[(prefix, suffix)] != target:
+                                    st.error(f"🚨 Poisoning: `{target}` sieht aus wie `{seen[(prefix, suffix)]}`")
+                                    found = True
+                                else: seen[(prefix, suffix)] = target
+                    if not found: st.success("✅ Keine verdächtigen Lookalikes gefunden.")
         st.subheader("4. ENS Resolver")
         ens_input = st.text_input("ENS Name oder Adresse")
         if st.button("ENS auflösen"):
             if ens_input:
                 try:
-                    res = requests.get(f"https://api.ensideas.com/ens/resolve/{ens_input}").json()
+                    res = requests.get(f"https://api.ensideas.com/ens/resolve/{ens_input}", timeout=10).json()
                     st.success(f"Adresse/Name: `{res.get('address') or res.get('name')}`")
                 except: st.error("ENS konnte nicht aufgelöst werden.")
 
@@ -445,8 +470,9 @@ with tab8:
             if create_addr:
                 key = get_api_key()
                 params = {"chainid": chain_id, "module": "contract", "action": "getcontractcreation", "contractaddresses": create_addr, "apikey": key}
-                res = requests.get(API_BASE, params=params).json()
-                if res.get("status") == "1":
+                res, err = safe_request_json(API_BASE, params)
+                if err: st.error(err)
+                elif res.get("status") == "1":
                     st.info(f"**Deployer:** `{res['result'][0].get('contractCreator')}`")
         st.subheader("6. Token Balance Checker")
         bal_wallet = st.text_input("Wallet Adresse", key="bal_wallet")
@@ -455,8 +481,9 @@ with tab8:
             if bal_wallet and bal_token:
                 key = get_api_key()
                 params = {"chainid": chain_id, "module": "account", "action": "tokenbalance", "contractaddress": bal_token, "address": bal_wallet, "tag": "latest", "apikey": key}
-                res = requests.get(API_BASE, params=params).json()
-                if res.get("status") == "1": st.success(f"Guthaben: **{int(res['result']) / 1e18:,.4f}** Token")
+                res, err = safe_request_json(API_BASE, params)
+                if err: st.error(err)
+                elif res.get("status") == "1": st.success(f"Guthaben: **{int(res['result']) / 1e18:,.4f}** Token")
 
     with f_tab4:
         st.subheader("7. Auto-Decoder (Base64/Hex)")
@@ -486,7 +513,7 @@ with tab8:
         if link_addr:
             st.markdown(f"[DexScreener](https://dexscreener.com/search?q={link_addr}) | [Revoke.cash](https://revoke.cash/address/{link_addr}) | [Etherscan](https://etherscan.io/address/{link_addr})")
 
-# --- TAB 9: SOURCE CODE SCANNER (Manueller Input) ---
+# --- TAB 9: SOURCE CODE SCANNER ---
 with tab9:
     st.header("📝 Manueller Smart Contract Scanner")
     st.write("Füge den gesamten Solidity-Quellcode hier ein. Die App sucht nach Lücken und simuliert einen Angriff.")
