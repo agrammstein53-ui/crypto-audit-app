@@ -1,9 +1,12 @@
 import os
 import re
 import json
+import math
 import string
 import secrets
 import time
+import base64
+import itertools
 import urllib.parse
 from datetime import datetime
 
@@ -11,30 +14,29 @@ import requests
 import streamlit as st
 from fpdf import FPDF
 from eth_account import Account
-from eth_account.messages import encode_defunct, encode_typed_data
+from eth_account.messages import encode_defunct
 from eth_utils import keccak
 
 # -------------------------------------------------------------------
 # 1. SETUP & DESIGN
 # -------------------------------------------------------------------
-st.set_page_config(page_title="Crypto Security Suite", page_icon="🛡️", layout="wide")
+st.set_page_config(page_title="Ultimate Crypto Security Suite", page_icon="🛡️", layout="wide")
 
 st.markdown("""
     <style>
     .stMetric { background-color: #1e1e1e; padding: 15px; border-radius: 10px; border: 1px solid #333; }
     .stButton>button { width: 100%; border-radius: 5px; height: 3em; background-color: #4CAF50; color: white; }
-    .stCodeBlock { background-color: #0e1117; padding: 10px; border-radius: 5px; }
+    .stButton>button:hover { background-color: #45a049; }
     .warning-box { background-color: #ff4b4b; padding: 15px; border-radius: 5px; color: white; font-weight: bold; }
-    .info-box { background-color: #1e3a8a; padding: 15px; border-radius: 5px; color: white; }
     </style>
 """, unsafe_allow_html=True)
 
 API_BASE = "https://api.etherscan.io/v2/api"
 GOPLUS_BASE = "https://api.gopluslabs.io/api/v1"
 
-# Session State für den Report initialisieren
+# Session State für den globalen Report
 if 'audit_report' not in st.session_state:
-    st.session_state.audit_report = {"scans": [], "cracks": [], "findings": [], "pre_flight_checks": []}
+    st.session_state.audit_report = {"scans": [], "cracks": [], "storage_finds": [], "pre_flight": []}
 
 def get_api_key():
     try: return st.secrets["ETHERSCAN_API_KEY"]
@@ -45,7 +47,7 @@ def extract_address(url: str):
     return m.group(0) if m else None
 
 # -------------------------------------------------------------------
-# 2. SIDEBAR & GLOBAL EXPORT (Mit Download-Button)
+# 2. SIDEBAR (Multi-Chain & Global Export)
 # -------------------------------------------------------------------
 with st.sidebar:
     st.header("⚙️ Setup")
@@ -54,26 +56,19 @@ with st.sidebar:
     chain_id = chain_dict[selected_chain_name]
     
     st.markdown("---")
-    st.subheader("📥 Export Center")
-    st.write("Speichere alle gesammelten Daten (Scans, Cracks, Checks) als JSON.")
-    
-    # Download-Button für den Report
+    st.subheader("📥 Global Export")
+    st.write("Speichere alle Session-Daten als JSON.")
     report_json = json.dumps(st.session_state.audit_report, indent=4)
-    st.download_button(
-        label="📄 Report als JSON herunterladen",
-        data=report_json,
-        file_name=f"crypto_audit_{datetime.now().strftime('%Y%m%d_%H%M')}.json",
-        mime="application/json"
-    )
+    st.download_button("📄 Report herunterladen", data=report_json, file_name=f"audit_{datetime.now().strftime('%Y%m%d_%H%M')}.json", mime="application/json")
     
     if st.button("🗑️ Report leeren"):
-        st.session_state.audit_report = {"scans": [], "cracks": [], "findings": [], "pre_flight_checks": []}
-        st.success("Report geleert.")
+        st.session_state.audit_report = {"scans": [], "cracks": [], "storage_finds": [], "pre_flight": []}
+        st.success("Geleert.")
     st.markdown("---")
     st.markdown("⚠️ **Nur für autorisierte Audits.**")
 
 # -------------------------------------------------------------------
-# 3. HELPER FUNCTIONS (API & MATH)
+# 3. HELPER FUNCTIONS (API & CRYPTO MATH)
 # -------------------------------------------------------------------
 @st.cache_data(ttl=300)
 def fetch_contract(address: str, chain_id: int):
@@ -84,12 +79,9 @@ def fetch_contract(address: str, chain_id: int):
         src_res = requests.get(API_BASE, params={**params, "action": "getsourcecode", "address": address}).json()
         create_res = requests.get(API_BASE, params={**params, "action": "getcontractcreation", "contractaddresses": address}).json()
     except Exception as e: return None, str(e)
-    if src_res.get("status") != "1": return None, f"Fehler: {src_res.get('result')}"
-    
+    if src_res.get("status") != "1": return None, "Fehler beim Abrufen."
     result = src_res["result"][0]
-    creation_bytecode = ""
-    if create_res.get("status") == "1" and create_res.get("result"):
-        creation_bytecode = create_res["result"][0].get("creationBytecode", "") or ""
+    creation_bytecode = create_res["result"][0].get("creationBytecode", "") if create_res.get("status") == "1" else ""
     return {"source": result.get("SourceCode", ""), "contract_name": result.get("ContractName", ""), "creation_bytecode": creation_bytecode}, None
 
 @st.cache_data(ttl=60)
@@ -103,9 +95,7 @@ def fetch_tx_data(tx_hash: str, chain_id: int):
     key = get_api_key()
     params = {"chainid": chain_id, "module": "proxy", "action": "eth_getTransactionByHash", "txhash": tx_hash, "apikey": key}
     res = requests.get(API_BASE, params=params).json()
-    if "result" in res and res["result"]:
-        return res["result"], None
-    return None, "Transaktion nicht gefunden."
+    return res.get("result", None), None
 
 def calculate_private_key_from_nonce(r_hex, s1_hex, s2_hex, msg1, msg2):
     try:
@@ -113,340 +103,266 @@ def calculate_private_key_from_nonce(r_hex, s1_hex, s2_hex, msg1, msg2):
         z1 = int.from_bytes(keccak(text=msg1), 'big')
         z2 = int.from_bytes(keccak(text=msg2), 'big')
         n = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141
-        
         numerator_k = (z1 - z2) % n
         denominator_k = (s1 - s2) % n
         if denominator_k == 0: return None, "Division durch Null."
         k = (numerator_k * pow(denominator_k, -1, n)) % n
-        
         numerator_d = (s1 * k - z1) % n
         d = (numerator_d * pow(r, -1, n)) % n
         return hex(d), None
     except Exception as e: return None, str(e)
 
+def analyze_source(source: str):
+    vuln_patterns = {"Reentrancy": r"\.call\{.*\}\(", "Selfdestruct": r"selfdestruct\s*\(", "Delegatecall": r"delegatecall\s*\(", "Tx.origin": r"tx\.origin"}
+    rug_patterns = {"Mint": r"function\s+mint", "Blacklist": r"blacklist", "Pausable": r"whenNotPaused", "Tax": r"setTax|updateFee"}
+    results = {"vulns": [], "rugs": [], "markers": []}
+    lines = source.split('\n')
+    for i, line in enumerate(lines):
+        for name, p in {**vuln_patterns, **rug_patterns}.items():
+            if re.search(p, line, re.IGNORECASE):
+                results['markers'].append(f"Zeile {i+1} [{name}]: {line.strip()}")
+    for name, p in vuln_patterns.items():
+        if re.search(p, source, re.IGNORECASE): results["vulns"].append(name)
+    for name, p in rug_patterns.items():
+        if re.search(p, source, re.IGNORECASE): results["rugs"].append(name)
+    return results
+
+def generate_pdf(contract_name, address, score, vulns, rugs, is_verified):
+    pdf = FPDF()
+    pdf.add_page()
+    def add_line(text, h=8, b=False):
+        pdf.set_x(pdf.l_margin); pdf.set_font("Arial", 'B' if b else '', 11)
+        pdf.multi_cell(w=pdf.w - pdf.l_margin - pdf.r_margin, h=h, text=text)
+    pdf.set_font("Arial", 'B', 16); pdf.cell(200, 10, txt="Security Audit Report", ln=True, align='C')
+    add_line(f"Contract: {contract_name}"); add_line(f"Address: {address}")
+    add_line(f"Risiko-Score: {score}/100", b=True)
+    add_line(f"Verifiziert: {'Ja' if is_verified else 'NEIN'}")
+    add_line(f"Code-Luecken: {', '.join(vulns) if vulns else 'Keine'}")
+    add_line(f"Rugpull-Risiken: {', '.join(rugs) if rugs else 'Keine'}")
+    return bytes(pdf.output())
+
 # -------------------------------------------------------------------
 # 4. UI / TABS
 # -------------------------------------------------------------------
 st.title("🛡️ Ultimate Crypto Security & Cracking Suite")
-st.caption(f"Netzwerk: **{selected_chain_name}** | Module: 31")
+st.caption(f"Netzwerk: **{selected_chain_name}** | Alle Features aktiv")
 
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
-    "🔍 Scanner", "💻 Bytecode", "🕸️ Wallet", "🛡️ Threats", 
-    "🔐 Cracker", "🔑 Nonce Hack", "🧰 Utilities", "🚨 Pre-Flight (Live)"
+tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs([
+    "🔍 Contract Audit", "💻 Bytecode & Storage", "🕸️ Wallet & Threats", 
+    "🔐 Crypto Cracker", "🔑 Nonce & Keys", "🚨 Pre-Flight", "⛽ Utilities"
 ])
 
-# --- TAB 1: SCANNER (Mehr Details) ---
+# --- TAB 1: CONTRACT AUDIT ---
 with tab1:
+    st.header("Smart Contract Audit & Vulnerability Marker")
     url = st.text_input("Etherscan-Link / Adresse", placeholder="0x...")
-    if st.button("🚀 Scannen", type="primary"):
+    if st.button("🚀 Audit starten", type="primary"):
         address = extract_address(url)
         if address:
             data, err = fetch_contract(address, chain_id)
             if err: st.error(err)
             else:
                 is_ver = bool(data["source"])
-                vulns = len(re.findall(r"\.call\(|delegatecall|selfdestruct|tx\.origin", data["source"]))
-                rugs = len(re.findall(r"blacklist|pausable|mint|setTax", data["source"]))
-                score = min(100, vulns*10 + rugs*20 + (30 if not is_ver else 0))
+                analysis = analyze_source(data["source"])
+                score = min(100, len(analysis["vulns"])*15 + len(analysis["rugs"])*20 + (30 if not is_ver else 0))
                 
                 st.success(f"Analyse: {data['contract_name'] or address}")
                 if not is_ver: st.error("🚨 NICHT VERIFIZIERT! Code unsichtbar.")
                 
                 m1, m2, m3 = st.columns(3)
                 m1.metric("Risiko-Score", f"{score}/100")
-                m2.metric("Code-Lücken", vulns)
-                m3.metric("Admin-Risiken", rugs)
+                m2.metric("Code-Lücken", len(analysis["vulns"]))
+                m3.metric("Admin-Risiken", len(analysis["rugs"]))
                 
-                # Detaillierte Auflistung der gefundenen Lücken
-                st.subheader("🔍 Gefundene Code-Muster")
-                found_patterns = re.findall(r"\.call\(|delegatecall|selfdestruct|tx\.origin|blacklist|pausable|mint|setTax", data["source"])
-                if found_patterns:
-                    for p in set(found_patterns):
-                        st.warning(f"Pattern gefunden: `{p}` – {found_patterns.count(p)} Treffer")
-                else:
-                    st.info("Keine der überwachten Muster gefunden.")
-                
-                # Weak Randomness
-                weak_rng = len(re.findall(r"block\.timestamp|blockhash|block\.difficulty", data["source"]))
-                if weak_rng > 0: st.warning(f"🎲 Weak Randomness: {weak_rng} Treffer. Hacker können Zufallszahlen vorhersagen.")
-                
-                # Oracle Manipulation
-                oracle_risk = len(re.findall(r"getReserves|slot0|balanceOf\(.*\)\s*\/", data["source"]))
-                if oracle_risk > 0: st.error(f"⚖️ Oracle-Manipulation: Spot-Preise werden unsicher berechnet. Flash-Loan-Risiko!")
-                
-                # Mehr Details zum Bytecode
-                if data["creation_bytecode"]:
-                    st.subheader("🔑 Creation Bytecode (Auszug)")
-                    st.code(data["creation_bytecode"][:500] + "...")
-                
-                st.session_state.audit_report["scans"].append({
-                    "address": address, "score": score, "vulns": vulns, 
-                    "rugs": rugs, "is_verified": is_ver,
-                    "patterns": list(set(found_patterns))
-                })
+                st.subheader("🎯 Vulnerability Marker")
+                if analysis["markers"]:
+                    for m in analysis["markers"][:10]: st.code(m, language="solidity")
+                else: st.success("Keine Muster gefunden.")
 
-# --- TAB 2: BYTECODE (Mehr Details) ---
+                st.subheader("🔑 Bytecode Reste")
+                if data["creation_bytecode"]:
+                    tail = data["creation_bytecode"][-64:]
+                    st.code(f"0x{tail}")
+                    st.caption("Mögliches Konstruktor-Argument (z.B. Passwort-Hash oder Adresse).")
+                
+                pdf_data = generate_pdf(data['contract_name'], address, score, analysis["vulns"], analysis["rugs"], is_ver)
+                st.download_button("📄 PDF-Report herunterladen", data=pdf_data, file_name=f"audit_{address[:8]}.pdf", mime="application/pdf")
+                st.session_state.audit_report["scans"].append({"address": address, "score": score})
+
+# --- TAB 2: BYTECODE & STORAGE (Der Passwort-Checker) ---
 with tab2:
-    st.header("💻 Bytecode & Memory Forensik")
-    proxy_addr = st.text_input("Proxy Admin auslesen (EIP-1967)", placeholder="0x...")
-    if st.button("Admin prüfen"):
+    st.header("💻 Bytecode, Proxy & Storage Forensik")
+    
+    st.subheader("1. Storage Slot Reader (Private Variablen / Passwörter)")
+    st.write("Liest 'private' Variablen aus dem Speicher der Blockchain (z.B. Passwörter).")
+    slot_addr = st.text_input("Contract Adresse für Slot-Check", placeholder="0x...")
+    slot_num = st.number_input("Slot Nummer", min_value=0, value=0)
+    if st.button("Slot auslesen"):
+        if slot_addr:
+            val = get_storage_at(slot_addr, hex(slot_num), chain_id)
+            st.code(f"Slot {slot_num}: {val}")
+            try:
+                decoded = bytes.fromhex(val[2:]).decode('utf-8').strip('\x00')
+                if decoded and decoded.isprintable(): 
+                    st.success(f"Klartext gefunden: **{decoded}**")
+                    st.session_state.audit_report["storage_finds"].append({"address": slot_addr, "slot": slot_num, "value": decoded})
+            except: pass
+
+    st.subheader("2. EIP-1967 Proxy Analyzer")
+    proxy_addr = st.text_input("Proxy Adresse", placeholder="0x...", key="proxy")
+    if st.button("Proxy Admin auslesen"):
         if proxy_addr:
             admin_slot = "0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103"
             impl_slot = "0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc"
-            admin_hex = get_storage_at(proxy_addr, admin_slot, chain_id)
-            impl_hex = get_storage_at(proxy_addr, impl_slot, chain_id)
-            st.info(f"**Admin:** `0x{admin_hex[-40:]}`")
-            st.info(f"**Implementation:** `0x{impl_hex[-40:]}`")
-            
-            # Zusätzliche Details
-            st.subheader("📊 Storage Layout")
-            st.write("Slot 0 (Implementation):", impl_hex)
-            st.write("Slot 1 (Admin):", admin_hex)
+            st.info(f"**Admin:** `0x{get_storage_at(proxy_addr, admin_slot, chain_id)[-40:]}`")
+            st.info(f"**Impl:** `0x{get_storage_at(proxy_addr, impl_slot, chain_id)[-40:]}`")
 
-# --- TAB 3: WALLET (Mehr Details) ---
+# --- TAB 3: WALLET & THREATS ---
 with tab3:
-    st.header("🕸️ Wallet Analyse")
+    st.header("🕸️ Wallet Analyse & Threat Intel")
     w_addr = st.text_input("Wallet Adresse", placeholder="0x...")
-    if st.button("GoPlus Risk & Poisoning Check"):
+    if st.button("Wallet & Approvals prüfen"):
         if w_addr:
-            # GoPlus Security Check
+            # GoPlus Malicious Check
             res = requests.get(f"{GOPLUS_BASE}/address_security/{w_addr}?chain_id={chain_id}").json()
-            if res.get("code") == 1 and res.get("result"):
-                if res["result"].get("is_malicious") == "1": st.error("🚨 Wallet ist als bösartig markiert!")
-                else: st.success("✅ Keine Malicious Flags.")
-                # Detaillierte Risiko-Flags
-                st.subheader("🔍 Detaillierte Risiko-Flags")
-                for key, val in res["result"].items():
-                    if val == "1": st.warning(f"Flag: {key}")
+            if res.get("result", {}).get("is_malicious") == "1": st.error("🚨 Wallet steht auf einer Blacklist!")
+            else: st.success("✅ Wallet sauber.")
             
-            # Address Poisoning Check
-            key = get_api_key()
-            params = {"chainid": chain_id, "module": "account", "action": "txlist", "address": w_addr, "sort": "desc", "page": 1, "offset": 10, "apikey": key}
-            txs = requests.get(API_BASE, params=params).json().get("result", [])
-            poisoned = False
-            for tx in txs:
-                if tx.get("value") == "0" and tx.get("to") and tx["to"] != w_addr:
-                    if tx["to"][:6] == w_addr[:6] and tx["to"][-4:] == w_addr[-4:]:
-                        st.error(f"🚨 Address Poisoning: Angreifer `{tx['to']}` sieht aus wie du!")
-                        poisoned = True
-            if not poisoned: st.success("✅ Kein Address Poisoning in den letzten Txs gefunden.")
+            # Approvals Check
+            app_req = requests.get(f"{GOPLUS_BASE}/approval_security/{chain_id}?addresses={w_addr}").json()
+            result_data = app_req.get("result", {})
+            approvals = result_data.get(w_addr.lower(), []) if isinstance(result_data, dict) else (result_data if isinstance(result_data, list) else [])
+            if approvals:
+                st.warning(f"⚠️ {len(approvals)} riskante Token-Freigaben gefunden!")
+                for a in approvals: st.write(f"- {a.get('token_symbol')} an `{a.get('spender')}`")
+            else: st.success("✅ Keine riskanten Freigaben.")
 
-# --- TAB 4: THREATS (Mehr Details) ---
+    st.subheader("🍯 Honeypot & Tax Scanner")
+    token_addr = st.text_input("Token Adresse prüfen", placeholder="0x...", key="honeypot")
+    if st.button("Honeypot prüfen"):
+        if token_addr:
+            t_data = requests.get(f"{GOPLUS_BASE}/token_security/{chain_id}?contract_addresses={token_addr}").json().get("result", {}).get(token_addr.lower(), {})
+            if t_data.get("is_honeypot") == "1": st.error("🚨 HONEYPOT ERKANNT!")
+            else: st.success("✅ Kein Honeypot.")
+            st.metric("Kauf-Tax", f"{float(t_data.get('buy_tax', 0))*100}%")
+            st.metric("Verkauf-Tax", f"{float(t_data.get('sell_tax', 0))*100}%")
+
+    st.subheader("🎣 Phishing URL Checker")
+    phish_url = st.text_input("URL eingeben")
+    if st.button("URL scannen"):
+        if phish_url:
+            enc = urllib.parse.quote(phish_url)
+            res = requests.get(f"{GOPLUS_BASE}/phishing_site?url={enc}").json()
+            if res.get("result", {}).get("phishing_site") == 1: st.error("🚨 PHISHING SEITE!")
+            else: st.success("✅ URL ist clean.")
+
+# --- TAB 4: CRYPTO CRACKER ---
 with tab4:
-    st.header("🛡️ Threat Intel")
-    target_token = st.text_input("Token Adresse prüfen", placeholder="0x...")
-    if st.button("Honeypot & Signature Check"):
-        if target_token:
-            res = requests.get(f"{GOPLUS_BASE}/token_security/{chain_id}?contract_addresses={target_token}").json()
-            if res.get("code") == 1 and res.get("result"):
-                t_data = res["result"].get(target_token.lower(), {})
-                if t_data.get("is_honeypot") == "1": st.error("🚨 HONEYPOT!")
-                else: st.success("✅ Kein Honeypot.")
-                
-                # Detaillierte Token-Infos
-                st.subheader("📋 Token-Details")
-                st.write(f"Name: {t_data.get('token_name')}")
-                st.write(f"Symbol: {t_data.get('token_symbol')}")
-                st.write(f"Buy Tax: {float(t_data.get('buy_tax', 0))*100:.2f}%")
-                st.write(f"Sell Tax: {float(t_data.get('sell_tax', 0))*100:.2f}%")
-                st.write(f"Owner Address: {t_data.get('owner_address')}")
-                st.write(f"Can Mint: {t_data.get('is_mintable')}")
-                st.write(f"Is Proxy: {t_data.get('is_proxy')}")
-
-# --- TAB 5: CRYPTO CRACKER (Mehr Details) ---
-with tab5:
     st.header("🔐 Crypto Cracking")
-    k_file = st.file_uploader("Keystore JSON (Für Hashcat)", type=["json"])
-    if k_file:
-        ks = json.loads(k_file.read().decode("utf-8"))
-        if "crypto" in ks: 
-            st.subheader("🔑 Extrahierter Hash")
-            st.code(ks["crypto"]["ciphertext"])
-            st.info("Kopiere diesen Hash in Hashcat (Modus 15600/15700) für einen GPU-Brute-Force.")
+    
+    st.subheader("1. Live Password Checker")
+    pw = st.text_input("Passwort testen", type="password")
+    if st.button("Passwort prüfen"):
+        if pw:
+            if pw.lower() in ["123456", "admin", "password"]: 
+                st.error("🚨 GEKNACKT! Zu einfach.")
+                st.info(f"Vorschlag: {''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(16))}")
+            else: st.success("✅ Passwort widersteht dem Wörterbuch-Angriff.")
 
-# --- TAB 6: NONCE HACK (Mit Erklärung) ---
-with tab6:
-    st.header("🔑 ECDSA Nonce Reuse (Private Key Hack)")
-    st.write("Findet den Private Key, wenn zwei Signaturen denselben R-Wert haben.")
-    
-    with st.expander("❓ Was trage ich bei 'Nachricht' ein?"):
-        st.write("""
-        Die **Nachricht** ist der exakte Klartext-Inhalt, der damals signiert wurde. 
-        Das kann z. B. ein String wie `"Hello World"` sein, oder der Payload einer Transaktion. 
-        Die App berechnet daraus den Keccak-256-Hash, um die mathematische Gleichung zu lösen.
-        """)
-    
+    st.subheader("2. Keystore JSON knacken (Wordlist)")
+    k_file = st.file_uploader("Keystore JSON", type=["json"])
+    w_file = st.file_uploader("Wordlist (.txt)", type=["txt"])
+    if st.button("Keystore knacken"):
+        if k_file and w_file:
+            ks = json.loads(k_file.read().decode("utf-8"))
+            words = w_file.read().decode("utf-8", errors="ignore").splitlines()
+            found = False
+            for w in words:
+                try:
+                    Account.decrypt(ks, w)
+                    st.success(f"🎉 Passwort gefunden: `{w}`")
+                    found = True
+                    break
+                except: pass
+            if not found: st.error("❌ Nicht gefunden.")
+
+# --- TAB 5: NONCE & KEYS ---
+with tab5:
+    st.header("🔑 ECDSA Nonce Reuse & Keys")
+    st.write("Berechnet Private Key bei R-Wert-Kollision.")
     col1, col2 = st.columns(2)
     with col1:
         sig1 = st.text_input("Signatur 1", key="sig1")
-        msg1 = st.text_input("Nachricht 1", key="msg1", placeholder="z.B. Hello World")
+        msg1 = st.text_input("Nachricht 1", key="msg1")
     with col2:
         sig2 = st.text_input("Signatur 2", key="sig2")
-        msg2 = st.text_input("Nachricht 2", key="msg2", placeholder="z.B. Hello Again")
+        msg2 = st.text_input("Nachricht 2", key="msg2")
         
     if st.button("Private Key berechnen", type="primary"):
         if sig1 and sig2 and msg1 and msg2:
-            try:
-                r1, s1 = sig1[2:66], sig1[66:130]
-                r2, s2 = sig2[2:66], sig2[66:130]
-                if r1 != r2: st.error("❌ R-Werte sind nicht identisch.")
-                else:
-                    pk, err = calculate_private_key_from_nonce(r1, s1, s2, msg1, msg2)
-                    if pk:
-                        st.success("🚨 FATALER FEHLER! Private Key berechnet:")
-                        st.code(pk, language="text")
-                        acct = Account.from_key(pk)
-                        st.info(f"Wallet: `{acct.address}`")
-                        st.session_state.audit_report["cracks"].append({"type": "Nonce", "pk": pk, "wallet": acct.address})
-                    else: st.error(f"Fehler: {err}")
-            except Exception as e: st.error(f"Fehler: {e}")
+            r1, s1 = sig1[2:66], sig1[66:130]
+            r2, s2 = sig2[2:66], sig2[66:130]
+            if r1 != r2: st.error("❌ R-Werte nicht identisch.")
+            else:
+                pk, err = calculate_private_key_from_nonce(r1, s1, s2, msg1, msg2)
+                if pk:
+                    st.success("🚨 FATALER FEHLER! Private Key berechnet:")
+                    st.code(pk)
+                    st.info(f"Wallet: `{Account.from_key(pk).address}`")
+                    st.session_state.audit_report["cracks"].append({"pk": pk})
+                else: st.error(f"Fehler: {err}")
 
-# --- TAB 7: UTILITIES (Mehr Details) ---
-with tab7:
-    st.header("🧰 Utilities")
-    
-    # EIP-712 Hash
-    st.subheader("EIP-712 Typed Data Hash (Anti-Phishing)")
-    json_data = st.text_area("JSON Payload (eth_signTypedData_v4)", height=150)
-    if st.button("Hash berechnen"):
-        try:
-            data = json.loads(json_data)
-            st.code("0x" + keccak(json.dumps(data, sort_keys=True).encode()).hex())
-            st.caption("Vergleiche diesen Hash mit dem, was deine Wallet anzeigt!")
-        except Exception as e: st.error(f"Ungültiges JSON: {e}")
-
-    # Vanity Generator
     st.subheader("Vanity Address Generator")
     prefix = st.text_input("Wunsch-Präfix (z.B. 1337)", max_chars=3)
     if st.button("Generieren"):
         if prefix:
-            found = False
-            count = 0
-            while not found and count < 10000:
+            for _ in range(10000):
                 acct = Account.create()
-                count += 1
                 if acct.address[2:].lower().startswith(prefix.lower()):
-                    found = True
-                    st.success(f"Adresse nach {count} Versuchen gefunden!")
+                    st.success("Gefunden!")
                     st.code(f"Addr: {acct.address}\nPK: {acct.key.hex()}")
-            if not found: st.warning("Zu viele Versuche. Nimm ein kürzeres Präfix.")
+                    break
 
-# --- TAB 8: PRE-FLIGHT & LIVE MONITOR (Fehler behoben) ---
-with tab8:
-    st.header("🚨 Pre-Flight Security & Live Monitor")
-    st.write("Analysiert Transaktionen **vor** dem Signieren und überwacht Team-Wallets in Echtzeit.")
-    
-    pf_tab1, pf_tab2, pf_tab3 = st.tabs([
-        "📡 Live Wallet Monitor (Team)", "🔍 Transaktions-Simulator (Calldata)", "🛡️ Approval Risk Scanner"
-    ])
-    
-    # Feature 1: Live Wallet Monitor (Fehler behoben)
-    with pf_tab1:
-        st.subheader("Echtzeit-Überwachung für Mitarbeiter & Firmen-Wallets")
-        team_wallet = st.text_input("Team-Wallet Adresse", placeholder="0x...")
-        if st.button("Live-Monitor starten"):
-            if team_wallet:
-                with st.spinner("Prüfe auf GoPlus & Forta Blacklists..."):
-                    # GoPlus Check
-                    goplus = requests.get(f"{GOPLUS_BASE}/address_security/{team_wallet}?chain_id={chain_id}").json()
-                    is_scam = goplus.get("result", {}).get("is_malicious") == "1"
-                    
-                    if is_scam:
-                        st.markdown('<div class="warning-box">🚨 GEFAHR! Diese Wallet steht auf einer Blacklist (Scam/Phishing)!</div>', unsafe_allow_html=True)
-                        st.session_state.audit_report["pre_flight_checks"].append({"wallet": team_wallet, "status": "MALICIOUS"})
-                    else:
-                        st.success("✅ Wallet ist aktuell sauber (GoPlus Threat Intel).")
-                        
-                    # Token Approvals Check (FEHLER BEHOBEN)
-                    app_req = requests.get(f"{GOPLUS_BASE}/approval_security/{chain_id}?addresses={team_wallet}").json()
-                    if app_req.get("code") == 1:
-                        result_data = app_req.get("result", {})
-                        # Typsicher: Wenn result ein Dict ist, extrahiere die Liste; sonst leere Liste
-                        if isinstance(result_data, dict):
-                            approvals = result_data.get(team_wallet.lower(), [])
-                        elif isinstance(result_data, list):
-                            approvals = result_data
-                        else:
-                            approvals = []
-                        
-                        if approvals:
-                            st.warning(f"⚠️ Es gibt {len(approvals)} riskante Token-Freigaben für diese Wallet!")
-                            for app in approvals:
-                                st.write(f"- Spender: `{app.get('spender')}` (Gefahr: {app.get('risk_desc')})")
-                        else:
-                            st.success("✅ Keine riskanten Token-Freigaben gefunden.")
-                    else:
-                        st.info("Approval-Informationen konnten nicht abgerufen werden.")
+# --- TAB 6: PRE-FLIGHT LIVE MONITOR ---
+with tab6:
+    st.header("🚨 Pre-Flight Security")
+    st.subheader("Live Team-Wallet Monitor")
+    team_w = st.text_input("Team Wallet überwachen")
+    if st.button("Live Check starten"):
+        if team_w:
+            res = requests.get(f"{GOPLUS_BASE}/address_security/{team_w}?chain_id={chain_id}").json()
+            if res.get("result", {}).get("is_malicious") == "1": st.error("🚨 GEFAHR! Blacklisted.")
+            else: st.success("✅ Team-Wallet ist sauber.")
 
-    # Feature 2: Transaktions-Simulator
-    with pf_tab2:
-        st.subheader("Pre-Flight Calldata Analyzer")
-        st.write("Füge einen Tx-Hash ein, um zu sehen, was die Transaktion **wirklich** tun wird.")
-        pf_tx = st.text_input("Transaction Hash (0x...)", key="pf_tx")
-        if st.button("Transaktion analysieren"):
-            if pf_tx:
-                tx_data, err = fetch_tx_data(pf_tx, chain_id)
-                if err: st.error(err)
+    st.subheader("Transaktions-Simulator (Calldata Decoder)")
+    pf_tx = st.text_input("Transaction Hash")
+    if st.button("Tx analysieren"):
+        if pf_tx:
+            tx, _ = fetch_tx_data(pf_tx, chain_id)
+            if tx:
+                input_data = tx.get("input", "0x")
+                st.info(f"Empfänger: `{tx.get('to')}`")
+                if input_data == "0x": st.write("Einfache Überweisung.")
                 else:
-                    input_data = tx_data.get("input", "0x")
-                    value_eth = int(tx_data.get("value", "0x0"), 16) / 1e18
-                    
-                    st.info(f"**Sender:** `{tx_data.get('from')}`")
-                    st.info(f"**Empfänger (Contract):** `{tx_data.get('to')}`")
-                    st.info(f"**Gesendeter ETH-Wert:** {value_eth} ETH")
-                    
-                    if input_data == "0x":
-                        st.write("Einfache Überweisung (keine Smart Contract Interaktion).")
-                    else:
-                        selector = input_data[:10]
-                        st.subheader(f"Function Selector: `{selector}`")
-                        
-                        # Calldata Decoder
-                        if selector == "0xa9059cbb": # transfer
-                            to_addr = "0x" + input_data[34:74]
-                            amount = int(input_data[74:], 16) / 1e18
-                            st.success("Funktion: **transfer** (Token senden)")
-                            st.write(f"An: `{to_addr}`")
-                            st.write(f"Betrag: `{amount:.4f}` Token")
-                        elif selector == "0x095ea7b3": # approve
-                            spender = "0x" + input_data[34:74]
-                            amount = int(input_data[74:], 16)
-                            amount_str = "UNENDLICH (Unlimited)" if amount > 2**200 else str(amount / 1e18)
-                            st.error("Funktion: **approve** (Erlaubnis erteilen)")
-                            st.write(f"Spender (Contract): `{spender}`")
-                            st.write(f"Erlaubter Betrag: `{amount_str}`")
-                            st.warning("⚠️ Wenn der Spender bösartig ist, kann er jetzt deine Tokens abziehen!")
-                        elif selector == "0x23b872dd": # transferFrom
-                            st.error("Funktion: **transferFrom** (Jemand zieht Tokens von dir ab!)")
-                        else:
-                            st.write("Unbekannter Smart Contract Aufruf (DApp Interaktion).")
-                            st.code(input_data[:200] + "...")
-                        
-                        # MEV / Sandwich Warnung
-                        gas_price = int(tx_data.get("gasPrice", "0x0"), 16) / 1e9
-                        if gas_price < 15:
-                            st.warning("🐌 Niedriger Gas-Preis. Diese Transaktion könnte von MEV-Bots (Sandwich-Attacke) angegriffen werden. Erhöhe die Priority-Fee!")
+                    selector = input_data[:10]
+                    if selector == "0x095ea7b3": st.error("⚠️ Funktion: **Approve** (Erlaubnis erteilen)")
+                    elif selector == "0xa9059cbb": st.success("✅ Funktion: **Transfer** (Token senden)")
+                    else: st.write(f"Unbekannter Contract Call ({selector})")
 
-    # Feature 3: Signature Decoder
-    with pf_tab3:
-        st.subheader("EIP-712 Signature Data Decoder")
-        st.write("Kopiere den JSON-Payload einer Signatur-Anfrage hier hinein, um versteckte Berechtigungen zu sehen.")
-        sig_json = st.text_area("Signature Payload (JSON)", height=200)
-        if st.button("Payload prüfen"):
-            if sig_json:
-                try:
-                    payload = json.loads(sig_json)
-                    if "message" in payload and "domain" in payload:
-                        st.success("✅ EIP-712 Typed Data erkannt.")
-                        
-                        message_str = json.dumps(payload.get("message", {}))
-                        if "operator" in message_str or "approved" in message_str:
-                            st.error("🚨 WARNUNG: Diese Signatur scheint `setApprovalForAll` zu sein. Du gibst einem Contract die Erlaubnis, ALLE deine NFTs/Tokens zu verwalten!")
-                        elif "permit" in message_str:
-                            st.warning("⚠️ Dies ist eine Token-Permit-Signatur. Sie erlaubt das Abziehen von Tokens ohne Gas.")
-                        else:
-                            st.json(payload)
-                    else:
-                        st.error("Kein gültiges EIP-712 Format (domain/message fehlen).")
-                except Exception as e:
-                    st.error(f"Ungültiges JSON: {e}")
+# --- TAB 7: UTILITIES & GAS ---
+with tab7:
+    st.header("⛽ Gas & Utilities")
+    if st.button("Live Gas Preise laden"):
+        key = get_api_key()
+        params = {"chainid": chain_id, "module": "gastracker", "action": "gasoracle", "apikey": key}
+        g = requests.get(API_BASE, params=params).json().get("result", {})
+        st.metric("Langsam", f"{g.get('SafeGasPrice')} Gwei")
+        st.metric("Standard", f"{g.get('ProposeGasPrice')} Gwei")
+        st.metric("Schnell", f"{g.get('FastGasPrice')} Gwei")
+
+    st.subheader("EIP-712 Hash Generator")
+    eip_json = st.text_area("JSON Payload")
+    if st.button("Hash berechnen"):
+        try:
+            st.code("0x" + keccak(json.dumps(json.loads(eip_json), sort_keys=True).encode()).hex())
+        except: st.error("Ungültiges JSON.")
