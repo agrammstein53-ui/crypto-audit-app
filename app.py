@@ -286,6 +286,20 @@ with tab4:
                 except: pass
             if not found: st.error("❌ Nicht gefunden.")
 
+from eth_account import Account
+import json
+
+# 1. Deinen Private Key (OHNE 0x am Anfang) und das Wunschpasswort
+private_key = "dein_privater_schluessel_ohne_0x"
+password = "DeinSicheresPasswort123!"
+
+# 2. Keystore generieren
+encrypted_json = Account.encrypt(private_key, password)
+
+# 3. Als Datei speichern
+with open("mein_wallet.json", "w") as f:
+    json.dump(encrypted_json, f)
+
 # --- TAB 5: NONCE & KEYS ---
 with tab5:
     st.header("🔑 ECDSA Nonce Reuse & Keys")
