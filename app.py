@@ -1,12 +1,9 @@
 import os
 import re
 import json
-import math
 import string
 import secrets
 import time
-import base64
-import itertools
 import urllib.parse
 from datetime import datetime
 
@@ -141,6 +138,15 @@ def generate_pdf(contract_name, address, score, vulns, rugs, is_verified):
     add_line(f"Rugpull-Risiken: {', '.join(rugs) if rugs else 'Keine'}")
     return bytes(pdf.output())
 
+# SICHERE KEYSTORE GENERIERUNG (Behebt den binascii.Error)
+def safe_encrypt_keystore(private_key, password):
+    pk = private_key.strip().replace("'", "").replace('"', "")
+    if pk.startswith("b"): pk = pk[1:]
+    if not pk.startswith("0x"): pk = "0x" + pk
+    if not re.fullmatch(r"0x[0-9a-fA-F]{64}", pk):
+        raise ValueError("Ungültiger Private Key! Er muss aus 64 Hex-Zeichen bestehen (optional mit 0x-Präfix).")
+    return Account.encrypt(pk, password)
+
 # -------------------------------------------------------------------
 # 4. UI / TABS
 # -------------------------------------------------------------------
@@ -223,12 +229,10 @@ with tab3:
     w_addr = st.text_input("Wallet Adresse", placeholder="0x...")
     if st.button("Wallet & Approvals prüfen"):
         if w_addr:
-            # GoPlus Malicious Check
             res = requests.get(f"{GOPLUS_BASE}/address_security/{w_addr}?chain_id={chain_id}").json()
             if res.get("result", {}).get("is_malicious") == "1": st.error("🚨 Wallet steht auf einer Blacklist!")
             else: st.success("✅ Wallet sauber.")
             
-            # Approvals Check
             app_req = requests.get(f"{GOPLUS_BASE}/approval_security/{chain_id}?addresses={w_addr}").json()
             result_data = app_req.get("result", {})
             approvals = result_data.get(w_addr.lower(), []) if isinstance(result_data, dict) else (result_data if isinstance(result_data, list) else [])
@@ -286,20 +290,6 @@ with tab4:
                 except: pass
             if not found: st.error("❌ Nicht gefunden.")
 
-from eth_account import Account
-import json
-
-# 1. Deinen Private Key (OHNE 0x am Anfang) und das Wunschpasswort
-private_key = "dein_privater_schluessel_ohne_0x"
-password = "DeinSicheresPasswort123!"
-
-# 2. Keystore generieren
-encrypted_json = Account.encrypt(private_key, password)
-
-# 3. Als Datei speichern
-with open("mein_wallet.json", "w") as f:
-    json.dump(encrypted_json, f)
-
 # --- TAB 5: NONCE & KEYS ---
 with tab5:
     st.header("🔑 ECDSA Nonce Reuse & Keys")
@@ -325,17 +315,6 @@ with tab5:
                     st.info(f"Wallet: `{Account.from_key(pk).address}`")
                     st.session_state.audit_report["cracks"].append({"pk": pk})
                 else: st.error(f"Fehler: {err}")
-
-    st.subheader("Vanity Address Generator")
-    prefix = st.text_input("Wunsch-Präfix (z.B. 1337)", max_chars=3)
-    if st.button("Generieren"):
-        if prefix:
-            for _ in range(10000):
-                acct = Account.create()
-                if acct.address[2:].lower().startswith(prefix.lower()):
-                    st.success("Gefunden!")
-                    st.code(f"Addr: {acct.address}\nPK: {acct.key.hex()}")
-                    break
 
 # --- TAB 6: PRE-FLIGHT LIVE MONITOR ---
 with tab6:
@@ -363,10 +342,12 @@ with tab6:
                     elif selector == "0xa9059cbb": st.success("✅ Funktion: **Transfer** (Token senden)")
                     else: st.write(f"Unbekannter Contract Call ({selector})")
 
-# --- TAB 7: UTILITIES & GAS ---
+# --- TAB 7: UTILITIES & GAS (Hier ist der Keystore Generator!) ---
 with tab7:
-    st.header("⛽ Gas & Utilities")
-    if st.button("Live Gas Preise laden"):
+    st.header("⛽ Utilities & Keystore Generator")
+    
+    st.subheader("1. Live Gas Tracker")
+    if st.button("Gas Preise laden"):
         key = get_api_key()
         params = {"chainid": chain_id, "module": "gastracker", "action": "gasoracle", "apikey": key}
         g = requests.get(API_BASE, params=params).json().get("result", {})
@@ -374,7 +355,21 @@ with tab7:
         st.metric("Standard", f"{g.get('ProposeGasPrice')} Gwei")
         st.metric("Schnell", f"{g.get('FastGasPrice')} Gwei")
 
-    st.subheader("EIP-712 Hash Generator")
+    st.subheader("2. Keystore JSON Generator (Behebt Odd-Length Error)")
+    st.write("Erstelle eine verschlüsselte JSON-Wallet aus deinem Private Key.")
+    pk_input = st.text_input("Private Key (mit oder ohne 0x)", type="password")
+    pw_input = st.text_input("Verschlüsselungs-Passwort", type="password")
+    if st.button("JSON generieren"):
+        if pk_input and pw_input:
+            try:
+                encrypted_json = safe_encrypt_keystore(pk_input, pw_input)
+                st.success("✅ Keystore erfolgreich generiert!")
+                st.json(encrypted_json)
+                st.download_button("📥 JSON herunterladen", data=json.dumps(encrypted_json), file_name="keystore.json", mime="application/json")
+            except Exception as e:
+                st.error(f"Fehler: {e}")
+
+    st.subheader("3. EIP-712 Hash Generator")
     eip_json = st.text_area("JSON Payload")
     if st.button("Hash berechnen"):
         try:
