@@ -202,8 +202,7 @@ def generate_pdf(contract_name, address, score, vulns, rugs, owner, bytecode_tai
     pdf.ln(10)
     pdf.set_font("Arial", 'I', 9)
     pdf.multi_cell(0, 5, txt="Disclaimer: Automatisch generiert. Kein Ersatz fuer ein formelles Audit.")
-    return pdf.output(dest="S").encode("latin-1", errors="replace")
-
+    return bytes(pdf.output())
 # -------------------------------------------------------------------
 # 5. UI / APP LOGIK
 # -------------------------------------------------------------------
